@@ -94,10 +94,38 @@ class Prevalidate(unittest.TestCase):
         v = c.prevalidate(out(reasons=[bad, r, r, r, r]), PAYLOAD)
         self.assertEqual(len(v["reasons"]), 3)
 
-    def test_bad_code_dropped(self):
-        for code in ("API_change", "a" * 41, "-lead", "trail-", "two--dash", "", 42, None):
+    def test_code_normalised(self):
+        cases = {
+            "R1": "r1",
+            "R6 keyword hit": "r6-keyword-hit",
+            "values_key renamed!": "values-key-renamed",
+            "API_change": "api-change",
+            "--two--dash--": "two-dash",
+            "api-change": "api-change",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(c.norm_code(raw), want, raw)
+            v = c.prevalidate(out(reasons=[{"code": raw, "evidence": LINE}]), PAYLOAD)
+            self.assertEqual(v["reasons"], [{"code": want, "evidence": LINE}], raw)
+
+    def test_long_code_cut_without_trailing_dash(self):
+        # 60 characters; normalised, the cut at 40 lands just after a "-".
+        sixty = "A" * 39 + " " + "b" * 20
+        self.assertEqual(len(sixty), 60)
+        self.assertEqual(c.norm_code(sixty), "a" * 39)
+        v = c.prevalidate(out(reasons=[{"code": sixty, "evidence": LINE}]), PAYLOAD)
+        self.assertEqual(v["reasons"][0]["code"], "a" * 39)
+        prose = "Breaking change: the notes API moved to /api/note/ (v537)"
+        self.assertEqual(len(prose), 57)
+        code = c.norm_code(prose)
+        self.assertLessEqual(len(code), 40)
+        self.assertFalse(code.endswith("-"))
+        self.assertRegex(code, c.REASON_CODE)
+
+    def test_unusable_code_dropped(self):
+        for code in ("---", "", "!!", " ", 42, None):
+            self.assertEqual(c.norm_code(code), "", repr(code))
             self.assertIsNone(c.prevalidate(out(reasons=[{"code": code, "evidence": LINE}]), PAYLOAD), repr(code))
-        self.assertIsNotNone(c.prevalidate(out(reasons=[{"code": "a" * 40, "evidence": LINE}]), PAYLOAD))
 
     def test_bad_evidence_and_extra_reason_keys(self):
         self.assertIsNone(c.prevalidate(out(reasons=[{"code": "x", "evidence": 42}]), PAYLOAD))

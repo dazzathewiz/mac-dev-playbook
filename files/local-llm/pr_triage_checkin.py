@@ -147,12 +147,25 @@ def norm_md(s):
     return re.sub("[%s]+" % JS_WS, " ", s).strip(" ").lower()
 
 
+def norm_code(code):
+    """A reason code in n8n's kebab-case form, or "" if nothing usable is left.
+
+    The model often answers with rule IDs or prose ("R6 keyword hit"), which
+    n8n would reject. Lower-case it, turn each run of other characters into
+    one "-", trim "-" from both ends, then cut to CODE_MAX and trim again.
+    """
+    if not isinstance(code, str):
+        return ""
+    code = re.sub(r"[^a-z0-9]+", "-", code.lower()).strip("-")
+    return code[:CODE_MAX].rstrip("-")
+
+
 def keep_reason(r, hay):
-    """True when n8n would keep this reason: valid shape and quotable evidence."""
+    """True when n8n would keep this reason (with its code normalised)."""
     if not isinstance(r, dict):
         return False
-    code, ev = r.get("code"), r.get("evidence")
-    if not (isinstance(code, str) and js_len(code) <= CODE_MAX and REASON_CODE.match(code)):
+    code, ev = norm_code(r.get("code")), r.get("evidence")
+    if not (code and js_len(code) <= CODE_MAX and REASON_CODE.match(code)):
         return False
     if not (isinstance(ev, str) and js_len(ev) <= EVIDENCE_MAX):
         return False
@@ -168,7 +181,7 @@ def prevalidate(out, payload_text):
         return None
     hay = norm_md(payload_text)
     reasons = out.get("reasons")
-    reasons = [{"code": r["code"], "evidence": r["evidence"]}
+    reasons = [{"code": norm_code(r["code"]), "evidence": r["evidence"]}
                for r in (reasons if isinstance(reasons, list) else []) if keep_reason(r, hay)][:MAX_REASONS]
     if not reasons:
         return None
