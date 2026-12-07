@@ -22,7 +22,7 @@ PAYLOAD = (
     "PR BODY (release notes, truncated):\n"
     "##### Breaking Changes\n"
     "- [#&#8203;12850](https://e.test/x) " + LINE + "\n"
-    "- The `notes` field is **removed** from all models → use `/api/note/`.\n"
+    "- The `notes` field is **removed** from all models \U00002192 use `/api/note/`.\n"
     "- Data migration converts existing markdown notes to HTML.\n"
 )
 
@@ -38,11 +38,11 @@ class NormMd(unittest.TestCase):
     def test_benchmark_cases(self):
         # n8n's fixtures/model/payload.json norm_md cases, plus model.test.js's own.
         cases = [
-            ("`Foo` → **bar** [link](http://x) &#X200B;ok", "foo -> bar link ok"),
+            ("`Foo` \U00002192 **bar** [link](http://x) &#X200B;ok", "foo -> bar link ok"),
             ("  Multi\n\nLine | table > quote # h  ", "multi line table quote h"),
-            ("​Zero‌width", "zero‌width"),
-            ("[#&#8203;12850](https://e.test/x) Tokens → `v2`", "12850 tokens -> v2"),
-            ("A​B &#X200B;C", "ab c"),
+            ("\U0000200bZero\U0000200cwidth", "zero\U0000200cwidth"),
+            ("[#&#8203;12850](https://e.test/x) Tokens \U00002192 `v2`", "12850 tokens -> v2"),
+            ("A\U0000200bB &#X200B;C", "ab c"),
             (None, ""),
         ]
         for raw, want in cases:
@@ -50,7 +50,7 @@ class NormMd(unittest.TestCase):
 
     def test_js_whitespace(self):
         # JS \s includes U+FEFF and not \x1c; Python's \s is the other way round.
-        self.assertEqual(c.norm_md("a﻿﻿b"), "a b")
+        self.assertEqual(c.norm_md("a\U0000feff\U0000feffb"), "a b")
         self.assertEqual(c.norm_md("a\x1cb"), "a\x1cb")
 
 
@@ -64,15 +64,15 @@ class Prevalidate(unittest.TestCase):
         plain = "#12850 Tokens are now issued in the v2 format and might be longer"
         self.assertNotIn(plain, PAYLOAD)
         self.assertIsNotNone(c.prevalidate(out(reasons=[{"code": "tokens", "evidence": plain}]), PAYLOAD))
-        arrow = "The notes field is removed from all models → use /api/note/"
+        arrow = "The notes field is removed from all models \U00002192 use /api/note/"
         self.assertIsNotNone(c.prevalidate(out(reasons=[{"code": "notes", "evidence": arrow}]), PAYLOAD))
         # As in n8n, `>` is blanked before the arrow is rewritten, so a typed
-        # "->" in evidence doesn't match a "→" in the payload.
+        # "->" in evidence doesn't match a "\U00002192" in the payload.
         typed = "The notes field is removed from all models -> use /api/note/"
         self.assertIsNone(c.prevalidate(out(reasons=[{"code": "notes", "evidence": typed}]), PAYLOAD))
 
     def test_elided_dropped(self):
-        for ev in ("Tokens are now issued ... longer", "Tokens are now issued in the v2 format…",
+        for ev in ("Tokens are now issued ... longer", "Tokens are now issued in the v2 format\U00002026",
                    "Tokens are now issued in the v2 format and might be longer..."):
             self.assertIsNone(c.prevalidate(out(reasons=[{"code": "elided", "evidence": ev}]), PAYLOAD), ev)
 

@@ -30,7 +30,7 @@ MAX_REASONS, CODE_MAX, EVIDENCE_MIN, EVIDENCE_MAX, SUMMARY_MAX = 3, 40, 12, 2000
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # JavaScript's \s and String.prototype.trim() whitespace, which differs from
 # Python's (no \x1c-\x1f or \x85; adds U+FEFF).
-JS_WS = "\t\n\v\f\r    -     　﻿"
+JS_WS = "\t\n\v\f\r \U000000a0\U00001680\U00002000-\U0000200a\U00002028\U00002029\U0000202f\U0000205f\U00003000\U0000feff"
 
 SYSTEM = """You review one dependency-update PR for a home Kubernetes GitOps repo. Advisory only; a human merges.
 Deterministic rule findings are included; do not contradict a rule marked blocked.
@@ -140,10 +140,10 @@ def js_slice(s, n):
 def norm_md(s):
     """n8n's normMd: applied to both evidence and payload."""
     s = "" if s is None else str(s)
-    s = re.sub("&#8203;|&#x200b;|​", "", s, flags=re.I)
+    s = re.sub("&#8203;|&#x200b;|\U0000200b", "", s, flags=re.I)
     s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
     s = re.sub(r"[`*|>#]", " ", s)
-    s = s.replace("→", "->")
+    s = s.replace("\U00002192", "->")
     return re.sub("[%s]+" % JS_WS, " ", s).strip(" ").lower()
 
 
@@ -156,7 +156,7 @@ def keep_reason(r, hay):
         return False
     if not (isinstance(ev, str) and js_len(ev) <= EVIDENCE_MAX):
         return False
-    if "..." in ev or "…" in ev:
+    if "..." in ev or "\U00002026" in ev:
         return False
     n = norm_md(ev)
     return js_len(n) >= EVIDENCE_MIN and n in hay
