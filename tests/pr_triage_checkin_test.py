@@ -14,6 +14,8 @@ SRC = Path(__file__).resolve().parent.parent / "files/local-llm/pr_triage_checki
 spec = importlib.util.spec_from_file_location("checkin", SRC)
 c = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(c)
+LOGGED = []
+c.log = LOGGED.append  # never write the real log from tests
 
 LINE = "Tokens are now issued in the v2 format and might be longer."
 PAYLOAD = (
@@ -96,7 +98,6 @@ class Prevalidate(unittest.TestCase):
 
     def test_code_normalised(self):
         cases = {
-            "R1": "r1",
             "R6 keyword hit": "r6-keyword-hit",
             "values_key renamed!": "values-key-renamed",
             "API_change": "api-change",
@@ -122,10 +123,31 @@ class Prevalidate(unittest.TestCase):
         self.assertFalse(code.endswith("-"))
         self.assertRegex(code, c.REASON_CODE)
 
-    def test_unusable_code_dropped(self):
-        for code in ("---", "", "!!", " ", 42, None):
-            self.assertEqual(c.norm_code(code), "", repr(code))
-            self.assertIsNone(c.prevalidate(out(reasons=[{"code": code, "evidence": LINE}]), PAYLOAD), repr(code))
+    def test_placeholder_code_unlabelled_reason_kept(self):
+        # Placeholders and bare rule ids name no finding; the reason and its
+        # evidence are still sent, so n8n can verify the quote.
+        for code in ("kebab-case", "Kebab Case", "code", "REASON", "rule", "<label>", "", "---", "!!", " ",
+                     "R1", "r6", "R12", 42, None):
+            self.assertEqual(c.norm_code(code), "unlabelled", repr(code))
+            del LOGGED[:]
+            v = c.prevalidate(out(reasons=[{"code": code, "evidence": LINE}]), PAYLOAD)
+            self.assertEqual(v["reasons"], [{"code": "unlabelled", "evidence": LINE}], repr(code))
+            self.assertEqual(LOGGED, ["1 reason code(s) named no finding; sent as unlabelled"], repr(code))
+        reasons = [{"code": "kebab-case", "evidence": LINE}, {"code": "api-change", "evidence": LINE},
+                   {"code": "R3", "evidence": LINE}]
+        del LOGGED[:]
+        v = c.prevalidate(out(reasons=reasons), PAYLOAD)
+        self.assertEqual([r["code"] for r in v["reasons"]], ["unlabelled", "api-change", "unlabelled"])
+        self.assertEqual(LOGGED, ["2 reason code(s) named no finding; sent as unlabelled"])
+
+    def test_real_codes_unchanged(self):
+        del LOGGED[:]
+        for code in ("patch-only-bugfixes", "breaking-api-change", "crd-change", "needs-db-migration",
+                     "r13", "r1-major-bump", "rules-changed", "code-signing", "kebab-case-names", "unlabelled"):
+            self.assertEqual(c.norm_code(code), code)
+        v = c.prevalidate(out(reasons=[{"code": "breaking-api-change", "evidence": LINE}]), PAYLOAD)
+        self.assertEqual(v["reasons"], [{"code": "breaking-api-change", "evidence": LINE}])
+        self.assertEqual(LOGGED, [])
 
     def test_bad_evidence_and_extra_reason_keys(self):
         self.assertIsNone(c.prevalidate(out(reasons=[{"code": "x", "evidence": 42}]), PAYLOAD))
@@ -143,13 +165,113 @@ class Prevalidate(unittest.TestCase):
         self.assertEqual(c.prevalidate(out(confidence="0.9"), PAYLOAD)["confidence"], 0.9)
         self.assertIsNone(c.prevalidate(out(confidence="high"), PAYLOAD))
         self.assertIsNone(c.prevalidate(out(confidence=float("nan")), PAYLOAD))
-        self.assertEqual(len(c.prevalidate(out(summary="x" * 700), PAYLOAD)["summary"]), 600)
-        # 600 UTF-16 code units, as JavaScript counts: an astral character is two.
+        self.assertEqual(c.prevalidate(out(summary="Short."), PAYLOAD)["summary"], "Short.")
+        # A single word over the limit is the one case cut inside a word.
+        s = c.prevalidate(out(summary="x" * 700), PAYLOAD)["summary"]
+        self.assertEqual(s, "x" * 599 + "\U00002026")
+        # At most 600 UTF-16 code units, as JavaScript counts: an astral character is two.
         s = c.prevalidate(out(summary="\U0001F600" * 400), PAYLOAD)["summary"]
-        self.assertEqual(c.js_len(s), 600)
+        self.assertLessEqual(c.js_len(s), 600)
+        self.assertTrue(s.endswith("\U00002026"))
+
+
+def words(n, word="word"):
+    """n words, space-separated, no sentence end."""
+    return " ".join([word] * n)
+
+
+class Summary(unittest.TestCase):
+    def test_short_summary_untouched(self):
+        for s in ("", "One sentence. Two", "x" * 600, words(120)):
+            self.assertLessEqual(c.js_len(s), 600)
+            self.assertEqual(c.trim_summary(s), s)
+
+    def test_cut_at_last_sentence_end(self):
+        first = "A" + words(70) + ". "          # sentence end near character 356
+        second = "B" + words(40) + "! "         # ...and near 557
+        s = first + second + "C" + words(40) + "? Done."
+        self.assertGreater(len(s), 600)
+        self.assertEqual(c.trim_summary(s), (first + second).rstrip())
+        self.assertTrue(c.trim_summary(s).endswith("!"))
+
+    def test_sentence_end_at_exactly_600(self):
+        s = "y" * 599 + ". more text follows here"
+        self.assertEqual(c.trim_summary(s), "y" * 599 + ".")
+        s = "y" * 600 + ". more"  # the "." is character 601: too late
+        self.assertEqual(c.trim_summary(s), "y" * 599 + "\U00002026")
+
+    def test_no_sentence_end_after_300_falls_back_to_word(self):
+        early = "Early sentence. " + words(150)  # only sentence end is at character 15
+        t = c.trim_summary(early)
+        self.assertLessEqual(c.js_len(t), 600)
+        self.assertTrue(t.endswith("word\U00002026"), t[-12:])
+        self.assertTrue(early.startswith(t[:-1]))
+        self.assertIn(early[len(t) - 1], " ")  # cut fell on a space, not mid-word
+
+    def test_never_mid_word(self):
+        # The live failure: "...requires verifying the cu".
+        s = "This update requires verifying the " + words(150, "customresourcedefinitions")
+        t = c.trim_summary(s)
+        self.assertLessEqual(c.js_len(t), 600)
+        self.assertTrue(t.endswith("customresourcedefinitions\U00002026"), t[-30:])
+        # The 600-unit limit falls inside a word, whatever the word length.
+        for w in ("a", "ab", "abcdefg", "abcdefghijklmnopq"):
+            s = words(400, w)
+            t = c.trim_summary(s)
+            self.assertLessEqual(c.js_len(t), 600, w)
+            self.assertEqual(t[:-1], s[:len(t) - 1], w)
+            self.assertIn(s[len(t) - 1], " ", w)
+            self.assertTrue(t.endswith(w + "\U00002026"), w)
+
+
+class Resolve(unittest.TestCase):
+    def test_filtered_trimmed_capped(self):
+        items = ["  Check the notes API callers.  ", "", "   ", 42, None, {"x": 1}, ["y"],
+                 "Run the DB migration on a copy first", "Confirm backups", "A fourth item"]
+        self.assertEqual(c.norm_resolve(items, "review"),
+                         ["Check the notes API callers.", "Run the DB migration on a copy first", "Confirm backups"])
+        self.assertEqual(c.norm_resolve(items, "block"), c.norm_resolve(items, "review"))
+
+    def test_cap_at_200_on_word_boundary(self):
+        long = words(60, "verify")  # 419 characters
+        r = c.norm_resolve([long], "review")[0]
+        self.assertLessEqual(len(r), 200)
+        self.assertEqual(r, long[:len(r)])
+        self.assertEqual(long[len(r)], " ")
+        self.assertTrue(r.endswith("verify"))
+        exact = "z" * 200
+        self.assertEqual(c.norm_resolve([exact], "review"), [exact])
+        self.assertEqual(c.norm_resolve(["  " + exact + "  "], "review"), [exact])
+        self.assertEqual(c.norm_resolve(["z" * 250], "review"), ["z" * 200])  # one long word
+
+    def test_omitted_for_low_or_empty(self):
+        self.assertEqual(c.norm_resolve(["Check X"], "low"), [])
+        for bad in (None, "Check X", {}, [], ["", " "], 3):
+            self.assertEqual(c.norm_resolve(bad, "review"), [], repr(bad))
 
 
 class ResultBody(unittest.TestCase):
+    JOB = {"id": 7, "pr": 203, "head_sha": "a" * 40, "payload": PAYLOAD}
+
+    def body(self, **o):
+        return c.result_body(self.JOB, "f" * 64, "b" * 64, c.prevalidate(out(**o), PAYLOAD))
+
+    def test_resolve_only_when_allowed(self):
+        allowed = set(c.BODY_KEYS) | {"resolve"}
+        b = self.body(resolve=["Check the notes API callers."])
+        self.assertEqual(set(b), allowed)
+        self.assertEqual(b["resolve"], ["Check the notes API callers."])
+        self.assertEqual(self.body(verdict="block", resolve=["x y"])["resolve"], ["x y"])
+        for o in ({"verdict": "low", "resolve": ["Check X"]}, {"resolve": []}, {"resolve": ["", "  "]},
+                  {"resolve": "Check X"}, {}):
+            b = self.body(**o)
+            self.assertEqual(list(b), list(c.BODY_KEYS), repr(o))
+
+    def test_no_unknown_keys(self):
+        b = self.body(resolve=["a b"], extra=1, think="...", format="json", reasons_extra=[])
+        self.assertTrue(set(b) <= set(c.BODY_KEYS) | set(c.OPTIONAL_KEYS))
+        self.assertEqual(c.OPTIONAL_KEYS, ("resolve",))
+
     def test_exact_keys(self):
         job = {"id": 7, "pr": 203, "head_sha": "a" * 40, "payload": PAYLOAD}
         v = c.prevalidate(out(extra=True, think="..."), PAYLOAD)

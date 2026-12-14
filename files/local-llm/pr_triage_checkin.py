@@ -25,8 +25,14 @@ LOCK = Path.home() / "Library/Caches/pr-triage.lock"
 VERDICTS = ("low", "review", "block")
 BODY_KEYS = ("job_id", "lease_token", "head_sha", "model", "model_digest",
              "verdict", "confidence", "reasons", "summary")
+OPTIONAL_KEYS = ("resolve",)  # sent only when present in the pre-validated result
 REASON_CODE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MAX_REASONS, CODE_MAX, EVIDENCE_MIN, EVIDENCE_MAX, SUMMARY_MAX = 3, 40, 12, 2000, 600
+MAX_RESOLVE, RESOLVE_MAX, SUMMARY_MIN_CUT = 3, 200, 300
+# Codes that name no finding: format placeholders echoed from the prompt, and
+# bare rule ids. Sent as UNLABELLED; the reason and its evidence are kept.
+PLACEHOLDER_CODE = re.compile(r"^(?:kebab-case|code|reason|rule|label|r(?:[1-9]|1[0-2]))?$")
+UNLABELLED = "unlabelled"
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 # JavaScript's \s and String.prototype.trim() whitespace, which differs from
 # Python's (no \x1c-\x1f or \x85; adds U+FEFF).
@@ -35,13 +41,20 @@ JS_WS = "\t\n\v\f\r \U000000a0\U00001680\U00002000-\U0000200a\U00002028\U0000202
 SYSTEM = """You review one dependency-update PR for a home Kubernetes GitOps repo. Advisory only; a human merges.
 Deterministic rule findings are included; do not contradict a rule marked blocked.
 Reply with ONLY JSON: {"verdict":"low|review|block","confidence":0.0-1.0,
-"reasons":[{"code":"kebab-case","evidence":"<exact quote copied from the payload>"}],"summary":"<=600 chars"}
+"reasons":[{"code":"<label>","evidence":"<exact quote copied from the payload>"}],"resolve":["<check or action>"],"summary":"<=500 chars"}
+low = routine; safe to merge without reading release notes.
+review = a human should read before merging (majors, breaking changes, migrations, API removals, storage/cluster components).
+block = should not merge as-is (incompatible, will fail to start, data-format change).
+Each code is a short kebab-case label naming the finding, e.g. patch-only-bugfixes, breaking-api-change, crd-change, needs-db-migration. A code must never be the word kebab-case or a rule id such as R1.
+Give resolve only when the verdict is review or block: up to 3 short, concrete things a reviewer must check or do before merging, each at most 200 characters. For low, omit resolve or give [].
+Keep the summary to at most 500 characters.
 Evidence rules: give at most 3 reasons. Each evidence string must be ONE complete line or sentence copied character-for-character from the payload, keeping backticks, markdown and arrows exactly as written. Never shorten with '...', never paraphrase, never join lines. If unsure, choose review."""
 # Not sent: Ollama's MLX runner rejects "format" (501). Kept as the shape n8n validates.
 SCHEMA = {"type": "object", "required": ["verdict", "confidence", "reasons", "summary"],
           "properties": {"verdict": {"enum": ["low", "review", "block"]}, "confidence": {"type": "number"},
                          "reasons": {"type": "array", "items": {"type": "object", "required": ["code", "evidence"],
                                      "properties": {"code": {"type": "string"}, "evidence": {"type": "string"}}}},
+                         "resolve": {"type": "array", "items": {"type": "string"}},
                          "summary": {"type": "string"}}}
 
 
@@ -137,6 +150,26 @@ def js_slice(s, n):
     return "".join(out)
 
 
+def js_trim(s):
+    """String.prototype.trim(), with JavaScript's whitespace set."""
+    return re.sub("^[%s]+|[%s]+$" % (JS_WS, JS_WS), "", s)
+
+
+def cut_words(s, n, suffix=""):
+    """s cut to at most n UTF-16 code units at a word boundary, plus suffix.
+
+    Only a single word longer than n is cut inside the word.
+    """
+    if js_len(s) <= n:
+        return s
+    room = n - js_len(suffix)
+    head = js_slice(s, room)
+    if not re.match("[%s]" % JS_WS, s[len(head):len(head) + 1]):
+        m = re.search("^(.*)[%s]" % JS_WS, head, flags=re.S)
+        head = m.group(1) if m and js_trim(m.group(1)) else head
+    return js_trim(head) + suffix
+
+
 def norm_md(s):
     """n8n's normMd: applied to both evidence and payload."""
     s = "" if s is None else str(s)
@@ -148,16 +181,43 @@ def norm_md(s):
 
 
 def norm_code(code):
-    """A reason code in n8n's kebab-case form, or "" if nothing usable is left.
+    """A reason code in n8n's kebab-case form; UNLABELLED for a placeholder.
 
     The model often answers with rule IDs or prose ("R6 keyword hit"), which
     n8n would reject. Lower-case it, turn each run of other characters into
     one "-", trim "-" from both ends, then cut to CODE_MAX and trim again.
+    What is left is UNLABELLED if it names nothing: empty (or not a string),
+    a format placeholder such as "kebab-case", or a bare rule id ("r6").
     """
-    if not isinstance(code, str):
-        return ""
+    code = code if isinstance(code, str) else ""
     code = re.sub(r"[^a-z0-9]+", "-", code.lower()).strip("-")
-    return code[:CODE_MAX].rstrip("-")
+    code = code[:CODE_MAX].rstrip("-")
+    return UNLABELLED if PLACEHOLDER_CODE.match(code) else code
+
+
+def norm_resolve(items, verdict):
+    """The resolve items n8n will show: trimmed non-empty strings, each cut
+    at a word boundary to RESOLVE_MAX, at most MAX_RESOLVE; [] for "low"."""
+    if verdict == "low" or not isinstance(items, list):
+        return []
+    items = [js_trim(i) for i in items if isinstance(i, str)]
+    return [cut_words(i, RESOLVE_MAX) for i in items if i][:MAX_RESOLVE]
+
+
+def trim_summary(s):
+    """s within SUMMARY_MAX, never cut mid-word.
+
+    Over the limit, cut after the last sentence end (". ", "! ", "? ") that
+    fits, if one falls after SUMMARY_MIN_CUT; else at the last space, adding an ellipsis.
+    """
+    if js_len(s) <= SUMMARY_MAX:
+        return s
+    head = js_slice(s, SUMMARY_MAX + 1)  # one more, to see the space after a final "."
+    ends = [m.end(1) for m in re.finditer("([.!?])(?=[%s])" % JS_WS, head)]
+    ends = [e for e in ends if SUMMARY_MIN_CUT < js_len(head[:e]) <= SUMMARY_MAX]
+    if ends:
+        return head[:ends[-1]]
+    return cut_words(s, SUMMARY_MAX, "\U00002026")
 
 
 def keep_reason(r, hay):
@@ -181,7 +241,7 @@ def prevalidate(out, payload_text):
         return None
     hay = norm_md(payload_text)
     reasons = out.get("reasons")
-    reasons = [{"code": norm_code(r["code"]), "evidence": r["evidence"]}
+    reasons = [{"code": norm_code(r.get("code")), "evidence": r["evidence"]}
                for r in (reasons if isinstance(reasons, list) else []) if keep_reason(r, hay)][:MAX_REASONS]
     if not reasons:
         return None
@@ -192,16 +252,23 @@ def prevalidate(out, payload_text):
     if conf != conf or conf in (float("inf"), float("-inf")):
         return None
     summary = out.get("summary", "")
-    return {"verdict": out["verdict"], "confidence": max(0.0, min(1.0, conf)), "reasons": reasons,
-            "summary": js_slice(summary if isinstance(summary, str) else str(summary), SUMMARY_MAX)}
+    v = {"verdict": out["verdict"], "confidence": max(0.0, min(1.0, conf)), "reasons": reasons,
+         "summary": trim_summary(summary if isinstance(summary, str) else str(summary))}
+    resolve = norm_resolve(out.get("resolve"), out["verdict"])
+    if resolve:
+        v["resolve"] = resolve
+    unlabelled = sum(r["code"] == UNLABELLED for r in reasons)
+    if unlabelled:
+        log("%d reason code(s) named no finding; sent as %s" % (unlabelled, UNLABELLED))
+    return v
 
 
 def result_body(job, lease, digest, out):
-    """The /result body: exactly BODY_KEYS, nothing else."""
+    """The /result body: exactly BODY_KEYS, plus any OPTIONAL_KEYS out has."""
     body = {"job_id": job["id"], "lease_token": lease, "head_sha": job["head_sha"],
             "model": MODEL, "model_digest": digest}
     body.update(out)
-    return {k: body[k] for k in BODY_KEYS}
+    return {k: body[k] for k in BODY_KEYS + tuple(k for k in OPTIONAL_KEYS if k in out)}
 
 
 def payload_text(job):
