@@ -507,7 +507,11 @@ launchctl print gui/$(id -u)/com.dazzathewiz.pr-triage
 tail -n 50 ~/Library/Logs/pr-triage/checkin.log
 ```
 
-`launchctl print` should show the agent loaded with `TRIAGE_N8N_URL` in its environment. The log shows one line per posted job with n8n's `accepted=`/`reason=` reply, and never the payload or the token. Run the client's tests with `python3 tests/pr_triage_checkin_test.py`.
+`launchctl print` should show the agent loaded with `TRIAGE_N8N_URL` in its environment. The log shows one line per posted job with n8n's `accepted=`/`reason=` reply, and never the payload, the token or the lease. Run the client's tests with `python3 tests/pr_triage_checkin_test.py`.
+
+A result the client doesn't send logs why, on one line: `job N pr P: not submitted (<check>; reasons: <k> kept / <n> given; dropped: not-in-payload×2, elided×1; verdict=<v> confidence=<c>)`. A first attempt that gets retried logs its own `attempt 1 not used; retrying (...)` line. The check is one of `not-json`, `not-object`, `bad-verdict`, `no-reasons` or `bad-confidence`. A reason is dropped as `bad-type`, `bad-code`, `too-long`, `elided`, `too-short` or `not-in-payload`.
+
+Each reply that isn't used is also kept in `~/Library/Logs/pr-triage/rejected/<job>-<attempt>.json` (folder `0700`, files `0600`): the model's raw reply, those labels, and the job id, PR, head SHA, model and digest, but not the payload, token or lease. Only the newest 20 files are kept. The reply may quote the payload, so these files stay on the Mac and the client never sends them anywhere.
 
 ---
 

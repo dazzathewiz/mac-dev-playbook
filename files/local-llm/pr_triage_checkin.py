@@ -19,6 +19,9 @@ MAX_JOBS, BUDGET_S, INFER_TIMEOUT_S, HEARTBEAT_S = 3, 25 * 60, 8 * 60, 5 * 60
 MIN_BATTERY, MIN_FREE_MEM_PCT = 40, 25
 LOG = Path.home() / "Library/Logs/pr-triage/checkin.log"
 LOCK = Path.home() / "Library/Caches/pr-triage.lock"
+# Raw replies of results not sent, for diagnosis. Local only; never sent.
+REJECTED = LOG.parent / "rejected"
+REJECTED_KEEP = 20
 
 # Mirrors n8n's validateModelResult (fluxcd apps/tools/n8n/triage/rules.js).
 # A result n8n would reject is not sent; a reason n8n would keep is not dropped.
@@ -63,7 +66,7 @@ def log(msg):
         LOG.parent.mkdir(parents=True, exist_ok=True)
         if LOG.exists() and LOG.stat().st_size > 5_000_000:
             LOG.write_text("")
-        with LOG.open("a") as f:
+        with LOG.open("a", encoding="utf-8") as f:
             f.write(time.strftime("%Y-%m-%dT%H:%M:%S ") + msg + "\n")
     except Exception:
         pass
@@ -125,12 +128,18 @@ def extract_json(s):
     return None
 
 
-def infer(payload_text):
+def infer_reply(payload_text):
+    """(the model's reply text, extract_json of it: None when no JSON)."""
     body = {"model": MODEL, "stream": False, "think": False, "keep_alive": "10m",
             "options": {"temperature": 0, "num_ctx": 32768},
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": payload_text}]}
     d = http("POST", OLLAMA + "/api/chat", body, timeout=INFER_TIMEOUT_S)
-    out = extract_json(d.get("message", {}).get("content", ""))
+    text = d.get("message", {}).get("content", "")
+    return text, extract_json(text)
+
+
+def infer(payload_text):
+    out = infer_reply(payload_text)[1]
     return out if isinstance(out, dict) else {}
 
 
@@ -220,37 +229,102 @@ def trim_summary(s):
     return cut_words(s, SUMMARY_MAX, "\U00002026")
 
 
-def keep_reason(r, hay):
-    """True when n8n would keep this reason (with its code normalised)."""
+def reason_drop(r, hay):
+    """Why n8n would drop this reason (one label per check), or None to keep it."""
     if not isinstance(r, dict):
-        return False
+        return "bad-type"
     code, ev = norm_code(r.get("code")), r.get("evidence")
     if not (code and js_len(code) <= CODE_MAX and REASON_CODE.match(code)):
-        return False
-    if not (isinstance(ev, str) and js_len(ev) <= EVIDENCE_MAX):
-        return False
+        return "bad-code"
+    if not isinstance(ev, str):
+        return "bad-type"
+    if js_len(ev) > EVIDENCE_MAX:
+        return "too-long"
     if "..." in ev or "\U00002026" in ev:
-        return False
+        return "elided"
     n = norm_md(ev)
-    return js_len(n) >= EVIDENCE_MIN and n in hay
+    if js_len(n) < EVIDENCE_MIN:
+        return "too-short"
+    if n not in hay:
+        return "not-in-payload"
+    return None
+
+
+def keep_reason(r, hay):
+    """True when n8n would keep this reason (with its code normalised)."""
+    return reason_drop(r, hay) is None
+
+
+def diag_confidence(out):
+    """The reply's confidence as a finite float, for the log only; else None."""
+    try:
+        conf = float(out.get("confidence", 0))
+    except Exception:
+        return None
+    return conf if conf == conf and conf not in (float("inf"), float("-inf")) else None
+
+
+def count_drops(why, drops):
+    """Record reason_drop labels in why: kept (capped) and dropped by label."""
+    why["kept"] = min(drops.count(None), MAX_REASONS)
+    for d in drops:
+        if d:
+            why["dropped"][d] = why["dropped"].get(d, 0) + 1
 
 
 def prevalidate(out, payload_text):
     """The model's verdict fields as n8n will accept them, or None."""
-    if not isinstance(out, dict) or out.get("verdict") not in VERDICTS:
-        return None
+    return judge(out, payload_text)[0]
+
+
+def judge(out, payload_text):
+    """(prevalidate's result, why). why is for diagnostics only.
+
+    why["reply"] names the check that rejected the reply ("not-json" when
+    extract_json found nothing, else "not-object", "bad-verdict",
+    "no-reasons", "bad-confidence"), or is None when accepted. given/kept
+    count the reasons; dropped counts each dropped reason by reason_drop's
+    label. verdict and confidence are present only when they parsed. Never
+    holds payload or reply text.
+    """
+    why = {"reply": None, "given": 0, "kept": 0, "dropped": {}}
+    if not isinstance(out, dict):
+        why["reply"] = "not-json" if out is None else "not-object"
+        return None, why
+    given = out.get("reasons")
+    given = given if isinstance(given, list) else []
+    why["given"] = len(given)
+    if out.get("verdict") in VERDICTS:
+        why["verdict"] = out["verdict"]
+    conf = diag_confidence(out)
+    if conf is not None:
+        why["confidence"] = conf
     hay = norm_md(payload_text)
-    reasons = out.get("reasons")
+    # The checks below decide, in their original order; why only records
+    # which one failed.
+    if out.get("verdict") not in VERDICTS:
+        why["reply"] = "bad-verdict"
+        try:  # diagnostics only: the reasons were never checked here before
+            count_drops(why, [reason_drop(r, hay) for r in given])
+        except Exception:
+            pass
+        return None, why
+    drops = [reason_drop(r, hay) for r in given]
+    count_drops(why, drops)
     reasons = [{"code": norm_code(r.get("code")), "evidence": r["evidence"]}
-               for r in (reasons if isinstance(reasons, list) else []) if keep_reason(r, hay)][:MAX_REASONS]
+               for r, d in zip(given, drops) if d is None][:MAX_REASONS]
+    why["kept"] = len(reasons)
     if not reasons:
-        return None
+        why["reply"] = "no-reasons"
+        return None, why
     try:
         conf = float(out.get("confidence", 0))
     except (TypeError, ValueError):
-        return None
+        why["reply"] = "bad-confidence"
+        return None, why
     if conf != conf or conf in (float("inf"), float("-inf")):
-        return None
+        why["reply"] = "bad-confidence"
+        return None, why
     summary = out.get("summary", "")
     v = {"verdict": out["verdict"], "confidence": max(0.0, min(1.0, conf)), "reasons": reasons,
          "summary": trim_summary(summary if isinstance(summary, str) else str(summary))}
@@ -260,7 +334,70 @@ def prevalidate(out, payload_text):
     unlabelled = sum(r["code"] == UNLABELLED for r in reasons)
     if unlabelled:
         log("%d reason code(s) named no finding; sent as %s" % (unlabelled, UNLABELLED))
-    return v
+    return v, why
+
+
+def describe(why):
+    """judge's why on one line: labels, counts, and verdict/confidence if parsed."""
+    parts = [why["reply"] or "accepted", "reasons: %d kept / %d given" % (why["kept"], why["given"])]
+    if why["dropped"]:
+        drops = sorted(why["dropped"].items(), key=lambda kv: (-kv[1], kv[0]))
+        parts.append("dropped: " + ", ".join("%s\u00d7%d" % kv for kv in drops))
+    vc = (["verdict=%s" % why["verdict"]] if "verdict" in why else []) + (
+        ["confidence=%g" % why["confidence"]] if "confidence" in why else [])
+    if vc:
+        parts.append(" ".join(vc))
+    return "; ".join(parts)
+
+
+_save_failed = False
+
+
+def save_rejected(job, digest, attempt, text, why):
+    """Keep a rejected reply under REJECTED, newest REJECTED_KEEP only. Never raises.
+
+    Holds the model's reply text (which may quote the payload) and judge's
+    why, with the job's id, PR, head SHA, model and digest; never the
+    payload, the token or the lease. Directory 0700, files 0600.
+    """
+    global _save_failed
+    try:
+        REJECTED.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(str(REJECTED), 0o700)
+        name = "%s-%d.json" % (re.sub(r"[^A-Za-z0-9_.-]", "_", str(job.get("id"))), attempt)
+        rec = {"job_id": job.get("id"), "pr": job.get("pr"), "head_sha": job.get("head_sha"),
+               "model": MODEL, "model_digest": digest, "attempt": attempt,
+               "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "why": why,
+               "reply": text if isinstance(text, str) else str(text)}
+        data = json.dumps(rec, indent=1, default=str)
+        fd = os.open(str(REJECTED / name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(fd, 0o600)
+            f.write(data)
+        files = sorted(REJECTED.glob("*.json"), key=lambda p: (p.stat().st_mtime, p.name), reverse=True)
+        for old in files[REJECTED_KEEP:]:
+            old.unlink()
+    except Exception as e:
+        if not _save_failed:
+            _save_failed = True
+            log("could not save a rejected reply: %s" % e)
+
+
+def why_not(out, payload_text):
+    """judge's why for a reply not used; diagnostics only, never raises."""
+    try:
+        return judge(out, payload_text)[1]
+    except Exception:
+        return {"reply": "unknown", "given": 0, "kept": 0, "dropped": {}}
+
+
+def report_drop(job, digest, attempt, text, why, what):
+    """Log why a reply was not used, and keep it locally. Never raises."""
+    try:
+        log("job %s pr %s: %s (%s)" % (job.get("id"), job.get("pr"), what, describe(why)))
+    except Exception:
+        pass
+    save_rejected(job, digest, attempt, text, why)
 
 
 def result_body(job, lease, digest, out):
@@ -288,7 +425,10 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--dry-run":
         job = json.loads(Path(sys.argv[2]).read_text())
         txt = payload_text(job)
-        print(json.dumps(prevalidate(infer(txt), txt), indent=1))
+        v, why = judge(infer(txt), txt)
+        if v is None:
+            print("not submitted (%s)" % describe(why), file=sys.stderr)
+        print(json.dumps(v, indent=1))
         return
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     lockf = LOCK.open("w")
@@ -329,16 +469,19 @@ def main():
                 break
             txt = payload_text(job)
             t = time.time()
+            attempt = 1
             try:
-                raw = infer(txt)
-                if raw.get("verdict") not in VERDICTS:
-                    raw = infer(txt)
-                out = prevalidate(raw, txt)
+                text, raw = infer_reply(txt)
+                if not (isinstance(raw, dict) and raw.get("verdict") in VERDICTS):
+                    report_drop(job, digest, attempt, text, why_not(raw, txt), "attempt 1 not used; retrying")
+                    attempt = 2
+                    text, raw = infer_reply(txt)
+                out, why = judge(raw, txt)
             except Exception as e:
                 log("job %s inference failed: %s" % (job["id"], e))
                 continue
             if out is None:
-                log("job %s: no valid verdict/evidence; not submitted" % job["id"])
+                report_drop(job, digest, attempt, text, why, "not submitted")
                 continue
             try:
                 res = http("POST", N8N + "/result", result_body(job, lease, digest, out), token, timeout=15)

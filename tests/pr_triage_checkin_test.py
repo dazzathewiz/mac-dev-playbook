@@ -7,6 +7,12 @@ a result n8n would reject nor drops a reason n8n would keep.
   python3 tests/pr_triage_checkin_test.py
 """
 import importlib.util
+import json
+import os
+import stat
+import tempfile
+import time
+import types
 import unittest
 from pathlib import Path
 
@@ -281,6 +287,274 @@ class ResultBody(unittest.TestCase):
                                      "verdict", "confidence", "reasons", "summary"})
         self.assertEqual(body["job_id"], 7)
         self.assertEqual(body["model_digest"], "b" * 64)
+
+
+# The pre-validation as it was before judge() and reason_drop(), verbatim
+# apart from the names: the oracle that accepted results are unchanged.
+def ref_keep_reason(r, hay):
+    if not isinstance(r, dict):
+        return False
+    code, ev = c.norm_code(r.get("code")), r.get("evidence")
+    if not (code and c.js_len(code) <= c.CODE_MAX and c.REASON_CODE.match(code)):
+        return False
+    if not (isinstance(ev, str) and c.js_len(ev) <= c.EVIDENCE_MAX):
+        return False
+    if "..." in ev or "\U00002026" in ev:
+        return False
+    n = c.norm_md(ev)
+    return c.js_len(n) >= c.EVIDENCE_MIN and n in hay
+
+
+def ref_prevalidate(out, payload_text):
+    if not isinstance(out, dict) or out.get("verdict") not in c.VERDICTS:
+        return None
+    hay = c.norm_md(payload_text)
+    reasons = out.get("reasons")
+    reasons = [{"code": c.norm_code(r.get("code")), "evidence": r["evidence"]}
+               for r in (reasons if isinstance(reasons, list) else []) if ref_keep_reason(r, hay)][:c.MAX_REASONS]
+    if not reasons:
+        return None
+    try:
+        conf = float(out.get("confidence", 0))
+    except (TypeError, ValueError):
+        return None
+    if conf != conf or conf in (float("inf"), float("-inf")):
+        return None
+    summary = out.get("summary", "")
+    v = {"verdict": out["verdict"], "confidence": max(0.0, min(1.0, conf)), "reasons": reasons,
+         "summary": c.trim_summary(summary if isinstance(summary, str) else str(summary))}
+    resolve = c.norm_resolve(out.get("resolve"), out["verdict"])
+    if resolve:
+        v["resolve"] = resolve
+    return v
+
+
+FAKE = {"code": "made-up", "evidence": "Drops support for PostgreSQL 15 entirely."}
+ARROW = "The notes field is removed from all models \U00002192 use /api/note/"
+# The fixtures used across the tests above, accepted and rejected.
+FIXTURES = [
+    out(), out(verdict="low"), out(verdict="block", resolve=["x y"]), out(verdict="merge"), {}, None, [], "x",
+    out(reasons=[{"code": "tokens", "evidence": "#12850 Tokens are now issued in the v2 format and might be longer"}]),
+    out(reasons=[{"code": "notes", "evidence": ARROW}]),
+    out(reasons=[{"code": "notes", "evidence": ARROW.replace("\U00002192", "->")}]),
+    out(reasons=[{"code": "elided", "evidence": "Tokens are now issued ... longer"}]),
+    out(reasons=[{"code": "short", "evidence": "v2 format"}]),
+    out(reasons=[{"code": "ok", "evidence": "now issued i"}]),
+    out(reasons=[FAKE]), out(reasons=[FAKE, {"code": "api-change", "evidence": LINE}]),
+    out(reasons=[FAKE] + [{"code": "api-change", "evidence": LINE}] * 4),
+    out(reasons=[{"code": "R6 keyword hit", "evidence": LINE}, {"code": "kebab-case", "evidence": LINE},
+                 {"code": 42, "evidence": LINE}, {"code": "A" * 39 + " " + "b" * 20, "evidence": LINE}]),
+    out(reasons=[{"code": "x", "evidence": 42}]), out(reasons=["str"]), out(reasons="nope"), out(reasons=[]),
+    out(reasons=[{"code": "api-change", "evidence": LINE, "note": "x"}]),
+    out(confidence=1.2), out(confidence=-0.1), out(confidence="0.9"), out(confidence="high"),
+    out(confidence=float("nan")), out(confidence=None), out(summary="x" * 700), out(summary="\U0001F600" * 400),
+    out(summary=42), out(resolve=["  Check the notes API callers.  ", "", 42, "Confirm backups", "A", "B"]),
+    out(verdict="low", resolve=["Check X"]), out(extra=True, think="..."),
+]
+
+
+def why(o, payload=PAYLOAD):
+    return c.judge(o, payload)[1]
+
+
+class DropReasons(unittest.TestCase):
+    def test_reply_level_labels(self):
+        cases = [
+            (c.extract_json("Looks fine to me."), "not-json"),
+            (c.extract_json('```json\n["review"]\n```'), "not-object"),
+            (out(verdict="merge"), "bad-verdict"),
+            (out(reasons=[]), "no-reasons"),
+            (out(reasons=[FAKE]), "no-reasons"),
+            (out(confidence="high"), "bad-confidence"),
+            (out(confidence=float("inf")), "bad-confidence"),
+            (out(), None),
+        ]
+        for o, want in cases:
+            self.assertEqual(why(o)["reply"], want, repr(o))
+
+    def test_per_reason_labels(self):
+        long_payload = PAYLOAD + "y" * 2100
+        cases = [
+            ("just a string", "bad-type"),
+            ({"code": "x", "evidence": 42}, "bad-type"),
+            ({"code": "x", "evidence": "y" * 2001}, "too-long"),
+            ({"code": "x", "evidence": "Tokens are now issued ... longer"}, "elided"),
+            ({"code": "x", "evidence": "Tokens are now issued in the v2 format\U00002026"}, "elided"),
+            ({"code": "x", "evidence": "v2 format"}, "too-short"),
+            (FAKE, "not-in-payload"),
+        ]
+        for r, want in cases:
+            w = why(out(reasons=[r]), long_payload)
+            self.assertEqual(w["dropped"], {want: 1}, repr(r))
+            self.assertEqual((w["kept"], w["given"], w["reply"]), (0, 1, "no-reasons"), repr(r))
+        # The code check can't fail after norm_code; its label, if it ever does.
+        real = c.norm_code
+        c.norm_code = lambda code: "Not Kebab"
+        try:
+            self.assertEqual(why(out())["dropped"], {"bad-code": 1})
+        finally:
+            c.norm_code = real
+
+    def test_reason_drop_matches_keep_reason(self):
+        hay = c.norm_md(PAYLOAD + "y" * 2100)
+        for o in FIXTURES:
+            for r in (o.get("reasons") if isinstance(o, dict) and isinstance(o.get("reasons"), list) else []):
+                self.assertEqual(c.reason_drop(r, hay) is None, ref_keep_reason(r, hay), repr(r))
+
+    def test_counts_and_parsed_fields(self):
+        w = why(out(verdict="review", confidence=0.7, reasons=[FAKE, FAKE, {"code": "e", "evidence": "a ... b"}]))
+        self.assertEqual(c.describe(w), "no-reasons; reasons: 0 kept / 3 given; "
+                                        "dropped: not-in-payload×2, elided×1; verdict=review confidence=0.7")
+        # verdict and confidence appear only when they parsed.
+        w = why(out(verdict="merge", confidence="high", reasons=[FAKE, {"code": "a", "evidence": LINE}]))
+        self.assertEqual(c.describe(w), "bad-verdict; reasons: 1 kept / 2 given; dropped: not-in-payload×1")
+        self.assertEqual(c.describe(why(None)), "not-json; reasons: 0 kept / 0 given")
+        w = why(out(reasons=[{"code": "a", "evidence": LINE}] * 5))
+        self.assertEqual((w["reply"], w["kept"], w["given"]), (None, 3, 5))
+
+    def test_accepted_results_byte_identical(self):
+        job = {"id": 7, "pr": 203, "head_sha": "a" * 40, "payload": PAYLOAD}
+        accepted = 0
+        for payload in (PAYLOAD, PAYLOAD + "y" * 2100):
+            for o in FIXTURES:
+                want, got = ref_prevalidate(o, payload), c.prevalidate(o, payload)
+                self.assertEqual(want is None, got is None, repr(o))
+                if want is None:
+                    continue
+                accepted += 1
+                sent = json.dumps(c.result_body(job, "f" * 64, "b" * 64, got)).encode()
+                self.assertEqual(sent, json.dumps(c.result_body(job, "f" * 64, "b" * 64, want)).encode(), repr(o))
+                self.assertTrue(set(json.loads(sent)) <= set(c.BODY_KEYS) | set(c.OPTIONAL_KEYS))
+        self.assertGreater(accepted, 20)
+
+
+class Rejected(unittest.TestCase):
+    JOB = {"id": 37, "pr": 341, "head_sha": "c" * 40, "payload": PAYLOAD}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = (c.REJECTED, c._save_failed)
+        c.REJECTED = Path(self.tmp.name) / "rejected"
+        c._save_failed = False
+
+    def tearDown(self):
+        c.REJECTED, c._save_failed = self.saved
+        self.tmp.cleanup()
+
+    def mode(self, p):
+        return stat.S_IMODE(os.stat(str(p)).st_mode)
+
+    def test_modes_and_content(self):
+        c.REJECTED.mkdir(mode=0o755)
+        os.chmod(str(c.REJECTED), 0o755)
+        (c.REJECTED / "37-1.json").write_text("{}")
+        os.chmod(str(c.REJECTED / "37-1.json"), 0o644)
+        c.save_rejected(self.JOB, "b" * 64, 1, "not json", why(None))
+        self.assertEqual(self.mode(c.REJECTED), 0o700)
+        f = c.REJECTED / "37-1.json"
+        self.assertEqual(self.mode(f), 0o600)
+        rec = json.loads(f.read_text())
+        self.assertEqual(rec["reply"], "not json")
+        self.assertEqual(rec["why"]["reply"], "not-json")
+        self.assertEqual((rec["job_id"], rec["pr"], rec["head_sha"], rec["model_digest"], rec["attempt"]),
+                         (37, 341, "c" * 40, "b" * 64, 1))
+        self.assertEqual(rec["model"], c.MODEL)
+        self.assertNotIn("payload", rec)
+
+    def test_capped_at_newest_20(self):
+        c.REJECTED.mkdir(mode=0o700)
+        now = time.time()
+        for i in range(22):
+            p = c.REJECTED / ("old%02d-1.json" % i)
+            p.write_text("{}")
+            os.utime(str(p), (now - 1000 + i, now - 1000 + i))
+        c.save_rejected(self.JOB, "b" * 64, 2, "reply", why(None))
+        names = sorted(p.name for p in c.REJECTED.glob("*.json"))
+        self.assertEqual(len(names), 20)
+        self.assertIn("37-2.json", names)
+        self.assertNotIn("old00-1.json", names)
+        self.assertNotIn("old02-1.json", names)
+        self.assertIn("old03-1.json", names)
+
+    def test_write_failure_logged_once_never_raises(self):
+        blocker = Path(self.tmp.name) / "file"
+        blocker.write_text("")
+        c.REJECTED = blocker / "rejected"
+        del LOGGED[:]
+        c.save_rejected(self.JOB, "b" * 64, 1, "reply", why(None))
+        c.save_rejected(self.JOB, "b" * 64, 2, "reply", why(None))
+        self.assertEqual(len(LOGGED), 1)
+        self.assertTrue(LOGGED[0].startswith("could not save a rejected reply"))
+
+    def test_unsafe_job_id_stays_in_directory(self):
+        c.save_rejected({"id": "../../x/y"}, "b" * 64, 1, "reply", why(None))
+        self.assertEqual([p.name for p in c.REJECTED.iterdir()], [".._.._x_y-1.json"])
+
+
+class MainRun(unittest.TestCase):
+    """A run of main() against stubs: what is logged, kept and sent."""
+    PAYLOAD_MARK, TOKEN, LEASE = "PAYLOADMARK-q7x Widgets now render twice as fast.", "TOKENMARK-k3v", "LEASEMARK-p9w"
+
+    def test_log_and_capture(self):
+        payload = PAYLOAD + self.PAYLOAD_MARK + "\n"
+        jobs = [{"id": 37, "pr": 341, "head_sha": "c" * 40, "payload": payload},
+                {"id": 38, "pr": 342, "head_sha": "d" * 40, "payload": payload},
+                {"id": 39, "pr": 343, "head_sha": "e" * 40, "payload": payload}]
+        good = out(reasons=[{"code": "api-change", "evidence": LINE}])
+        replies = [
+            "Looks fine to me.",  # job 37, attempt 1: not JSON, so a retry
+            json.dumps(out(confidence=0.7, reasons=[FAKE, dict(FAKE, code="b"), {"code": "e", "evidence": "a ... b"}])),
+            json.dumps(good),  # job 38: accepted
+            json.dumps(out(confidence="high")),  # job 39: rejected, no retry
+        ]
+        sent = []
+
+        def http(method, url, body=None, token=None, timeout=10):
+            self.assertEqual(token, self.TOKEN)
+            if url.endswith("/claim"):
+                return {"jobs": jobs, "lease_token": self.LEASE}
+            if url.endswith("/result"):
+                sent.append(body)
+                return {"accepted": True, "reason": None}
+            return {}
+
+        tmp = tempfile.TemporaryDirectory()
+        names = ("N8N", "LOCK", "REJECTED", "preflight", "sh", "http", "infer_reply", "subprocess", "_save_failed")
+        saved = {n: getattr(c, n) for n in names}
+        self.addCleanup(tmp.cleanup)
+        rejected = Path(tmp.name) / "rejected"
+        c.N8N, c.LOCK, c.REJECTED = "https://n8n.test/triage", Path(tmp.name) / "lock", rejected
+        c.preflight = lambda: (None, "b" * 64)
+        c.sh = lambda *a: self.TOKEN + "\n"
+        c.http = http
+        c.infer_reply = lambda txt: (lambda t: (t, c.extract_json(t)))(replies.pop(0))
+        c.subprocess = types.SimpleNamespace(Popen=lambda *a, **k: types.SimpleNamespace(terminate=lambda: None))
+        del LOGGED[:]
+        try:
+            c.main()
+        finally:
+            for n, v in saved.items():
+                setattr(c, n, v)
+        self.assertEqual(replies, [])
+        self.assertEqual(LOGGED[0], "job 37 pr 341: attempt 1 not used; retrying (not-json; reasons: 0 kept / 0 given)")
+        self.assertEqual(LOGGED[1], "job 37 pr 341: not submitted (no-reasons; reasons: 0 kept / 3 given; "
+                                    "dropped: not-in-payload×2, elided×1; verdict=review confidence=0.7)")
+        self.assertRegex(LOGGED[2], r"^job 38 pr 342 -> review \(\d+s\) accepted=True reason=None$")
+        self.assertEqual(LOGGED[3], "job 39 pr 343: not submitted (bad-confidence; reasons: 1 kept / 1 given; "
+                                    "verdict=review)")
+        self.assertEqual(len(LOGGED), 4)
+        for line in LOGGED:
+            for secret in (self.TOKEN, self.LEASE, "PAYLOADMARK", "Widgets now", LINE[:20], "PostgreSQL"):
+                self.assertNotIn(secret, line)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0], c.result_body(jobs[1], self.LEASE, "b" * 64, c.prevalidate(good, payload)))
+        files = sorted(p.name for p in rejected.iterdir())
+        self.assertEqual(files, ["37-1.json", "37-2.json", "39-1.json"])
+        for name in files:
+            text = (rejected / name).read_text()
+            for secret in (self.TOKEN, self.LEASE, "PAYLOADMARK"):
+                self.assertNotIn(secret, text, name)
+        self.assertEqual(json.loads((rejected / "37-1.json").read_text())["reply"], "Looks fine to me.")
 
 
 if __name__ == "__main__":
